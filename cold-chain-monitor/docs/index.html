@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cold-chain monitor</title>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.3.4/dist/mqtt.min.js"></script>
+<style>
+  :root { color-scheme: light dark; --bg:#fff; --fg:#1a1a1a; --mut:#6b6b6b; --card:#f3f3f1;
+          --ok:#1D9E75; --warn:#BA7517; --bad:#E24B4A; --band:rgba(29,158,117,.18); }
+  @media (prefers-color-scheme: dark) { :root { --bg:#161616; --fg:#eee; --mut:#9a9a9a; --card:#232323; } }
+  body { margin:0; padding:24px; max-width:720px; margin-inline:auto;
+         font-family:system-ui,sans-serif; background:var(--bg); color:var(--fg); }
+  h1 { font-size:22px; font-weight:500; margin:0 0 12px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px; }
+  .badge { color:#fff; padding:4px 10px; border-radius:999px; font-size:13px; background:var(--mut); }
+  .card { background:var(--card); border-radius:12px; padding:16px; margin-bottom:12px; }
+  #temp { font-size:64px; font-weight:500; line-height:1; }
+  #state { display:inline-block; color:#fff; padding:4px 12px; border-radius:8px; margin-left:12px;
+           vertical-align:middle; background:var(--mut); }
+  .stats { display:flex; gap:24px; margin-top:10px; font-size:14px; }
+  canvas { width:100%; height:160px; display:block; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  td, th { text-align:left; padding:4px 6px; border-bottom:1px solid var(--mut); }
+  input { padding:6px 8px; font-size:14px; flex:1; min-width:180px; }
+  button { padding:6px 14px; font-size:14px; cursor:pointer; }
+  .small { color:var(--mut); font-size:13px; }
+</style>
+</head>
+<body>
+<h1>Cold-chain monitor</h1>
+
+<div class="row">
+  <span id="link" class="badge">Not connected</span>
+  <span id="dev" class="badge">Device unknown</span>
+  <span id="fresh" class="badge">Waiting for data</span>
+</div>
+
+<div class="row">
+  <input id="topic" placeholder="Enter your topic prefix">
+  <button id="go">Connect</button>
+</div>
+
+<div class="card">
+  <span id="temp">--</span> <span class="small">&deg;C</span>
+  <span id="state">NO DATA</span>
+  <div class="stats small">
+    <span>Humidity: <b id="hum">--</b> %</span>
+    <span>Min: <b id="min">--</b></span>
+    <span>Max: <b id="max">--</b></span>
+    <span>Avg: <b id="avg">--</b></span>
+  </div>
+</div>
+
+<div class="card">
+  <div class="small">Last 60 readings. The green band is the safe range, 2 to 8 &deg;C.</div>
+  <canvas id="chart" width="680" height="160"></canvas>
+</div>
+
+<div class="card">
+  <table>
+    <thead><tr><th>Received</th><th>Temp</th><th>Alarm</th><th>Type</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+</div>
+
+<script>
+const BROKER = "wss://broker.hivemq.com:8884/mqtt";
+const SAFE_MIN = 2, SAFE_MAX = 8, Y_MIN = -5, Y_MAX = 20;
+const $ = id => document.getElementById(id);
+let client = null, readings = [], lastMsgAt = 0;
+let sum = 0, n = 0, lo = Infinity, hi = -Infinity;
+
+function setBadge(id, text, color) { const e = $(id); e.textContent = text; e.style.background = color; }
+
+function connect(base) {
+  base = base.trim();
+  if (!base) return;
+  if (client) client.end(true);
+  history.replaceState(null, "", "#" + encodeURIComponent(base));
+  setBadge("link", "Connecting...", "var(--mut)");
+
+  client = mqtt.connect(BROKER, {
+    clientId: "dash-" + Math.random().toString(16).slice(2, 10),
+    reconnectPeriod: 3000
+  });
+  client.on("connect", () => {
+    setBadge("link", "Broker connected", "var(--ok)");
+    client.subscribe([base + "/reading", base + "/status"]);
+  });
+  client.on("reconnect", () => setBadge("link", "Reconnecting...", "var(--warn)"));
+  client.on("close", () => setBadge("link", "Broker disconnected", "var(--bad)"));
+  client.on("message", (topic, buf) => {
+    const msg = buf.toString();
+    if (topic.endsWith("/status")) {
+      const on = msg === "online";
+      setBadge("dev", on ? "Device online" : "Device offline", on ? "var(--ok)" : "var(--bad)");
+      return;
+    }
+    let d;
+    try { d = JSON.parse(msg); } catch (e) { return; }
+    if (typeof d.temp !== "number") return;
+
+    lastMsgAt = Date.now();
+    readings.push(d.temp);
+    if (readings.length > 60) readings.shift();
+    sum += d.temp; n++; lo = Math.min(lo, d.temp); hi = Math.max(hi, d.temp);
+
+    $("temp").textContent = d.temp.toFixed(1);
+    $("hum").textContent = typeof d.hum === "number" ? d.hum : "--";
+    $("min").textContent = lo.toFixed(1);
+    $("max").textContent = hi.toFixed(1);
+    $("avg").textContent = (sum / n).toFixed(1);
+    $("state").textContent = d.alarm ? "ALARM" : "SAFE";
+    $("state").style.background = d.alarm ? "var(--bad)" : "var(--ok)";
+    addRow(d);
+    draw();
+  });
+}
+
+function addRow(d) {
+  const tb = $("rows"), tr = document.createElement("tr");
+  [new Date().toLocaleTimeString(), d.temp.toFixed(1) + " \u00B0C",
+   d.alarm ? "ALARM" : "ok", d.buffered ? "buffered" : "live"]
+    .forEach(t => { const td = document.createElement("td"); td.textContent = t; tr.appendChild(td); });
+  tb.prepend(tr);
+  while (tb.rows.length > 8) tb.deleteRow(-1);
+}
+
+function draw() {
+  const c = $("chart"), g = c.getContext("2d"), w = c.width, h = c.height;
+  const css = getComputedStyle(document.body);
+  const y = v => h - 4 - ((Math.max(Y_MIN, Math.min(Y_MAX, v)) - Y_MIN) / (Y_MAX - Y_MIN)) * (h - 8);
+  g.clearRect(0, 0, w, h);
+  g.fillStyle = css.getPropertyValue("--band");
+  g.fillRect(0, y(SAFE_MAX), w, y(SAFE_MIN) - y(SAFE_MAX));
+  g.strokeStyle = css.getPropertyValue("--fg"); g.lineWidth = 2; g.beginPath();
+  readings.forEach((v, i) => { const x = i * (w / 59); i ? g.lineTo(x, y(v)) : g.moveTo(x, y(v)); });
+  g.stroke();
+}
+
+setInterval(() => {                          // reliability: warn when data stops
+  if (!lastMsgAt) return;
+  const age = Math.round((Date.now() - lastMsgAt) / 1000);
+  if (age > 15) setBadge("fresh", "No data for " + age + " s", "var(--warn)");
+  else setBadge("fresh", "Data fresh", "var(--ok)");
+}, 2000);
+
+$("go").onclick = () => connect($("topic").value);
+const fromUrl = decodeURIComponent(location.hash.slice(1));
+if (fromUrl) { $("topic").value = fromUrl; connect(fromUrl); }
+</script>
+</body>
+</html>
